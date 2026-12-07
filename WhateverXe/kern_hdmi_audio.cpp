@@ -86,6 +86,87 @@ void wakeAt(volatile uint8_t *base,uint64_t stage) {
  if(wakeRestoreCall)thread_call_enter_delayed(wakeRestoreCall,deadline);
 }
 
+// ---- 1a. Probe the HDA link after the framebuffer powers audio -------------
+// The TGL reference showed that AppleHDA's first link reset can run before the
+// framebuffer's hwEnableAudio has powered the display audio domain. Re-assert
+// the codec wake after that call, then ask AppleHDA to probe the link once more
+// after one second. This follows the verified TGL v5 ordering without writing
+// the power-well registers directly.
+uint64_t nowNs() {
+ uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;
+}
+uint64_t readReg(uint32_t offset) {
+ return wakeBase ? *reinterpret_cast<volatile uint32_t *>(wakeBase+offset) : UINT64_MAX;
+}
+uint32_t pulseWake() {
+ if(!wakeBase)return UINT32_MAX;
+ auto buf=reinterpret_cast<volatile uint32_t *>(wakeBase+0x48414);
+ if(*buf!=UINT32_MAX)*buf=*buf|0x80000000U;
+ auto reg=reinterpret_cast<volatile uint32_t *>(wakeBase+0x65F10);
+ const uint32_t value=*reg;
+ if(value!=UINT32_MAX) {
+  *reg=value&~(1U<<15);IODelay(1000);
+  *reg=(*reg)|(1U<<15);IODelay(1000);
+ }
+ return *reg;
+}
+// WEXHDMIAudioReprobe: {calls, status (1 probed | 2 no controller | 3 no symbol),
+//  probe return, 0x65F10 before, after wake, after probe, PWR_WELL_CTL1,
+//  PWR_WELL_CTL2, AUDIO_PIN_BUF_CTL}.
+mach_vm_address_t probeAudioLinkFn;
+thread_call_t hdaReprobeCall;
+volatile bool hdaReprobeRequested;
+uint64_t hdaReprobeRec[9];
+void reprobeHdaLink(thread_call_param_t,thread_call_param_t) {
+ hdaReprobeRec[0]++;
+ hdaReprobeRec[3]=readReg(0x65F10);
+ hdaReprobeRec[4]=pulseWake();
+ hdaReprobeRec[6]=readReg(0x45400);
+ hdaReprobeRec[7]=readReg(0x45404);
+ IOService *controller=nullptr;
+ if(auto match=IOService::serviceMatching("AppleHDAController")) {
+  if(auto it=IOService::getMatchingServices(match)) {
+   controller=OSDynamicCast(IOService,it->getNextObject());
+   if(controller)controller->retain();
+   it->release();
+  }
+  match->release();
+ }
+ if(!controller)hdaReprobeRec[1]=2;
+ else if(!probeAudioLinkFn)hdaReprobeRec[1]=3;
+ else {
+  hdaReprobeRec[2]=reinterpret_cast<uint32_t (*)(void *)>(probeAudioLinkFn)(controller);
+  hdaReprobeRec[1]=1;
+ }
+ hdaReprobeRec[5]=readReg(0x65F10);
+ hdaReprobeRec[8]=readReg(0x48414);
+ publish("WEXHDMIAudioReprobe",hdaReprobeRec,sizeof(hdaReprobeRec));
+ if(controller)controller->release();
+}
+// WEXHDMIAudioHwEnable: {calls, ns, 0x65F10 before, after original,
+//  after wake, AUD_PIN_ELD_CP_VLD, return, schedule status}.
+mach_vm_address_t orgHwEnableAudio;
+uint64_t hwEnableRec[8];
+uint64_t wrapHwEnableAudio(void *controller,void *framebuffer,void *path) {
+ hwEnableRec[0]++;hwEnableRec[1]=nowNs();
+ hwEnableRec[2]=readReg(0x65F10);
+ const auto ret=FunctionCast(wrapHwEnableAudio,orgHwEnableAudio)(controller,framebuffer,path);
+ hwEnableRec[3]=readReg(0x65F10);
+ hwEnableRec[4]=pulseWake();
+ hwEnableRec[5]=readReg(0x650C0);
+ hwEnableRec[6]=ret;
+ if(!hdaReprobeRequested) {
+  hdaReprobeRequested=true;
+  hdaReprobeCall=thread_call_allocate(reprobeHdaLink,nullptr);
+  if(hdaReprobeCall) {
+   uint64_t deadline;clock_interval_to_deadline(1,NSEC_PER_SEC,&deadline);
+   hwEnableRec[7]=thread_call_enter_delayed(hdaReprobeCall,deadline) ? 1 : 2;
+  } else hwEnableRec[7]=3;
+ }
+ publish("WEXHDMIAudioHwEnable",hwEnableRec,sizeof(hwEnableRec));
+ return ret;
+}
+
 // ---- 2. External display audio flag ---------------------------------------
 // AppleIntelFramebuffer::setupDisplayResources takes the audio flag (fb+0x424c)
 // from the display's AGDC resource configuration. Without AGDC policy it stays
@@ -656,18 +737,24 @@ bool WEXHDMIAudio::processFramebuffer(KernelPatcher &patcher,size_t index,mach_v
  patcher.clearError();
  KernelPatcher::RouteRequest route {"__ZN21AppleIntelFramebuffer21setupDisplayResourcesEv",wrapSetupRes,orgSetupRes};
  const bool ok=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
- IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioFBReady",ok);
- return ok;
+ KernelPatcher::RouteRequest reprobeRoute {"__ZN31AppleIntelFramebufferController13hwEnableAudioEP21AppleIntelFramebufferP21AppleIntelDisplayPath",wrapHwEnableAudio,orgHwEnableAudio};
+ const bool reprobeOk=patcher.routeMultiple(index,&reprobeRoute,1,address,size);patcher.clearError();
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioFBReady",ok && reprobeOk);
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioReprobeHookReady",reprobeOk);
+ return ok && reprobeOk;
 }
 
 bool WEXHDMIAudio::processController(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!requested() || orgFBEvent)return false;
  execCmdFn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18AppleHDAController19executeCodecCommandEP16IOHDACodecDevicejPj",address,size);
  patcher.clearError();
+ probeAudioLinkFn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18AppleHDAController14probeAudioLinkEv",address,size);
+ patcher.clearError();
  bool ok=execCmdFn!=0;
  ok=hookAddress(patcher,index,address,size,"__ZN18AppleHDAController23framebufferEventHandlerEPvP13IOFramebufferiS0_",reinterpret_cast<void *>(wrapFBEvent),orgFBEvent) && ok;
  ok=hookAddress(patcher,index,address,size,"__ZN18AppleHDAController19edidIsValidForAudioEP6OSDatai",reinterpret_cast<void *>(wrapEdidValid),orgEdidValid) && ok;
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioControllerReady",ok);
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioReprobeSymbolReady",probeAudioLinkFn!=0);
  return ok;
 }
 
