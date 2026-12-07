@@ -168,6 +168,121 @@ static TGLRPCS::State tglRPCSPowerState{},tglRPCSPowerFailure{};
 static void tglRPCSPowerObserve(void *,uint64_t,uint64_t,unsigned);
 static bool tglRPCSPowerSerialize(void *,void *,OSSerialize *);
 
+// Read-only ADL-S display-audio sampling. The boot-time HDA scan happens
+// close to framebuffer publication, so take one sample as soon as the
+// framebuffer start returns and another after AppleHDA has had time to probe.
+// No display or HDA register is written and no driver function is hooked.
+namespace AudioReadout {
+static constexpr uint32_t GPU[] {
+  0x45400,0x45404,0x48414,0x65020,0x650C0,0x65900,0x65F10,0x65E80,0x65EF0
+};
+static constexpr uint32_t HDA[] {
+  0x00,0x08,0x0C,0x20,0x24,0x40,0x48,0x58
+};
+static thread_call_t delayedCall;
+IOPCIDevice *gpu;
+static bool scheduled;
+
+static uint64_t now() {
+  uint64_t tick,ns;
+  clock_get_uptime(&tick);
+  absolutetime_to_nanoseconds(tick,&ns);
+  return ns;
+}
+
+static void publishGPU(volatile uint8_t *base,uint32_t stage,const char *name) {
+  if(!base || !name)return;
+  uint64_t record[4+2*arrsize(GPU)] {1};
+  record[1]=now();
+  record[2]=stage;
+  record[3]=arrsize(GPU);
+  for(size_t i=0;i<arrsize(GPU);++i) {
+    record[4+2*i]=GPU[i];
+    record[5+2*i]=*reinterpret_cast<volatile uint32_t *>(base+GPU[i]);
+  }
+  IORegistryEntry::getRegistryRoot()->setProperty(name,record,sizeof(record));
+}
+
+static void publishHDA() {
+  IOService *controller=nullptr;
+  if(auto match=IOService::serviceMatching("AppleHDAController")) {
+    if(auto services=IOService::getMatchingServices(match)) {
+      if(auto service=OSDynamicCast(IOService,services->getNextObject())) {
+        controller=service;
+        controller->retain();
+      }
+      services->release();
+    }
+    match->release();
+  }
+
+  uint64_t record[5+2*arrsize(HDA)] {1};
+  record[1]=now();
+  record[2]=controller ? 1 : 0;
+  if(controller) {
+    if(auto value=OSDynamicCast(OSNumber,controller->getProperty("status-mask")))
+      record[4]=value->unsigned64BitValue();
+    if(auto codecs=OSDynamicCast(OSArray,controller->getProperty("CodecList")))
+      record[3]=codecs->getCount();
+    if(auto pci=controller->getProvider() ? OSDynamicCast(IOPCIDevice,controller->getProvider()) : nullptr) {
+      if(auto map=pci->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
+        if(map->getVirtualAddress() && map->getLength()>=0x60) {
+          auto base=reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+          for(size_t i=0;i<arrsize(HDA);++i) {
+            record[5+2*i]=HDA[i];
+            record[6+2*i]=*reinterpret_cast<volatile uint32_t *>(base+HDA[i]);
+          }
+        }
+        map->release();
+      }
+    }
+  }
+  OSSafeReleaseNULL(controller);
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXAudioReadoutLateHDA",record,sizeof(record));
+}
+
+static void delayed(thread_call_param_t,thread_call_param_t) {
+  auto selected=gpu;
+  gpu=nullptr;
+  if(selected) {
+    if(auto map=selected->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
+      if(map->getVirtualAddress() && map->getLength()>=0x1000000)
+        publishGPU(reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()),3,"WEXAudioReadoutLate");
+      map->release();
+    }
+    publishHDA();
+    OSSafeReleaseNULL(selected);
+  }
+}
+
+static bool schedule(IOService *provider) {
+  if(!checkKernelArgument("-wex-audio-readout") || !provider)return false;
+  if(__atomic_exchange_n(&scheduled,true,__ATOMIC_ACQ_REL))return true;
+  auto pci=OSDynamicCast(IOPCIDevice,provider);
+  if(!pci)return false;
+  if(auto map=pci->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
+    if(map->getVirtualAddress() && map->getLength()>=0x1000000)
+      publishGPU(reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()),2,"WEXAudioReadoutFBStart");
+    map->release();
+  }
+  gpu=pci;
+  gpu->retain();
+  delayedCall=thread_call_allocate_with_options(delayed,nullptr,
+    THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+  if(!delayedCall) {
+    OSSafeReleaseNULL(gpu);
+    return false;
+  }
+  uint64_t deadline;
+  clock_interval_to_deadline(2,kSecondScale,&deadline);
+  if(!thread_call_enter_delayed(delayedCall,deadline)) {
+    OSSafeReleaseNULL(gpu);
+    return false;
+  }
+  return true;
+}
+}
+
 
 // Stock 23J631/24H32 IOSurface moved fields used inline by the exact DP1 donor.
 // The matrix moved into its attachment storage; preserve all three native
@@ -4556,6 +4671,8 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                 };
                 for(auto &reg:registers)reg[1]=io.read(reg[0]);
                 physicalGPU->setProperty("ADLSDisplayBoot",registers,sizeof(registers));
+                if(checkKernelArgument("-wex-audio-readout"))
+                    AudioReadout::publishGPU(reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()),1,"WEXAudioReadoutEarly");
             }
             SYSLOG("igfx","Display12 GT boot readout status=%u fuses=%x/%x/%x/%x/%x release=%x/%x",
                 static_cast<unsigned>(gt.status),gt.fuses[0],gt.fuses[1],gt.fuses[2],gt.fuses[3],gt.fuses[4],
@@ -15200,6 +15317,7 @@ bool XE::wrapTGLFramebufferStart(IOService *that, IOService *provider) {
  tglRecordStartOrder(4,that,9,0,0,result);
 	tglFBIRQPublish();
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLFramebufferStartResult", result);
+ if(result && callbackXE->adlsDisplaySelected) AudioReadout::schedule(provider);
  // Inspect the actual donor BAR map after framebuffer startup. This does
  // not change mapping attributes, page tables, registers or accelerator state.
  const bool venturaInspection=(XELP::kernelOS(version)==XELP::OS::Ventura);
