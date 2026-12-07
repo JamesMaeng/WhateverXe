@@ -204,41 +204,47 @@ static void publishGPU(volatile uint8_t *base,uint32_t stage,const char *name) {
 }
 
 static void publishHDA() {
-  IOService *controller=nullptr;
-  if(auto match=IOService::serviceMatching("AppleHDAController")) {
-    if(auto services=IOService::getMatchingServices(match)) {
-      if(auto service=OSDynamicCast(IOService,services->getNextObject())) {
-        controller=service;
-        controller->retain();
-      }
-      services->release();
-    }
-    match->release();
-  }
+  static constexpr size_t maxControllers=4;
+  uint64_t summary[3] {1,now(),0};
+  auto match=IOService::serviceMatching("AppleHDAController");
+  auto services=match ? IOService::getMatchingServices(match) : nullptr;
+  if(match && services) {
+    while(summary[2]<maxControllers) {
+      auto object=services->getNextObject();
+      auto controller=OSDynamicCast(IOService,object);
+      if(!controller)break;
 
-  uint64_t record[5+2*arrsize(HDA)] {1};
-  record[1]=now();
-  record[2]=controller ? 1 : 0;
-  if(controller) {
-    if(auto value=OSDynamicCast(OSNumber,controller->getProperty("status-mask")))
-      record[4]=value->unsigned64BitValue();
-    if(auto codecs=OSDynamicCast(OSArray,controller->getProperty("CodecList")))
-      record[3]=codecs->getCount();
-    if(auto pci=controller->getProvider() ? OSDynamicCast(IOPCIDevice,controller->getProvider()) : nullptr) {
-      if(auto map=pci->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
-        if(map->getVirtualAddress() && map->getLength()>=0x60) {
-          auto base=reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
-          for(size_t i=0;i<arrsize(HDA);++i) {
-            record[5+2*i]=HDA[i];
-            record[6+2*i]=*reinterpret_cast<volatile uint32_t *>(base+HDA[i]);
+      uint64_t record[6+2*arrsize(HDA)] {1};
+      record[1]=summary[1];
+      record[2]=summary[2]++;
+      record[5]=~0ULL;
+      if(auto value=OSDynamicCast(OSNumber,controller->getProperty("status-mask")))
+        record[3]=value->unsigned64BitValue();
+      if(auto codecs=OSDynamicCast(OSArray,controller->getProperty("CodecList")))
+        record[4]=codecs->getCount();
+      if(auto value=OSDynamicCast(OSNumber,controller->getProperty("IOHDACodecAddress")))
+        record[5]=value->unsigned64BitValue();
+      if(auto pci=controller->getProvider() ? OSDynamicCast(IOPCIDevice,controller->getProvider()) : nullptr) {
+        if(auto map=pci->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
+          if(map->getVirtualAddress() && map->getLength()>=0x60) {
+            auto base=reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+            for(size_t i=0;i<arrsize(HDA);++i) {
+              record[6+2*i]=HDA[i];
+              record[7+2*i]=*reinterpret_cast<volatile uint32_t *>(base+HDA[i]);
+            }
           }
+          map->release();
         }
-        map->release();
       }
+      char property[40];
+      snprintf(property,sizeof(property),"WEXAudioReadoutLateHDA%llu",
+        static_cast<unsigned long long>(record[2]));
+      IORegistryEntry::getRegistryRoot()->setProperty(property,record,sizeof(record));
     }
   }
-  OSSafeReleaseNULL(controller);
-  IORegistryEntry::getRegistryRoot()->setProperty("WEXAudioReadoutLateHDA",record,sizeof(record));
+  OSSafeReleaseNULL(services);
+  OSSafeReleaseNULL(match);
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXAudioReadoutLateHDA",summary,sizeof(summary));
 }
 
 static void delayed(thread_call_param_t,thread_call_param_t) {
