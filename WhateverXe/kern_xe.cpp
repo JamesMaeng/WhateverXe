@@ -281,7 +281,8 @@ static bool schedule(IOService *provider) {
   }
   uint64_t deadline;
   clock_interval_to_deadline(2,kSecondScale,&deadline);
-  if(!thread_call_enter_delayed(delayedCall,deadline)) {
+  const bool alreadyPending = thread_call_enter_delayed(delayedCall,deadline);
+  if(alreadyPending) {
     OSSafeReleaseNULL(gpu);
     return false;
   }
