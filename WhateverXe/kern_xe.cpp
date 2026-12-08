@@ -18,6 +18,7 @@
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
+#include "kern_tglva_pitch_fix_policy.hpp"
 #include "kern_xelp_native_placement.hpp"
 #include <Headers/kern_disasm.hpp>
 #include <Headers/kern_crypto.hpp>
@@ -775,6 +776,63 @@ struct TGLVMBoundary {
 bool tglVMRead(uint64_t address,uint64_t &value) {
  return (address>>47)==0x1FFFF && tglVM.nofault &&
   tglVM.nofault(address,reinterpret_cast<uint64_t>(&value),sizeof(value))==sizeof(value);
+}
+
+static mach_vm_address_t orgTGLVAPatchCodechal;
+static bool tglVAPitchFixReady;
+static uint64_t tglVAPitchFixHits;
+static bool tglVAPitchFixSerializeHits(void *, void *, OSSerialize *serializer) {
+    const uint64_t count = __atomic_load_n(&tglVAPitchFixHits, __ATOMIC_RELAXED);
+    auto *num = OSNumber::withNumber(count, 64);
+    if (!num) return false;
+    const bool ok = num->serialize(serializer);
+    num->release();
+    return ok;
+}
+static void wrapTGLVAPatchCodechal(void *context, void *stream, uint32_t *token) {
+    if (LIKELY(tglVAPitchFixReady && context && token)) {
+        uintptr_t sidebandEnd = 0;
+        memcpy(&sidebandEnd,
+            static_cast<const uint8_t *>(context) + TGLVAPitchFixPolicy::SidebandEndOffset,
+            sizeof(sidebandEnd));
+        const uint32_t fixed = TGLVAPitchFixPolicy::sanitizeSidebandPatchList(token, sidebandEnd);
+        if (fixed != 0U)
+            __atomic_fetch_add(&tglVAPitchFixHits, static_cast<uint64_t>(fixed), __ATOMIC_RELAXED);
+    }
+    FunctionCast(wrapTGLVAPatchCodechal, orgTGLVAPatchCodechal)(context, stream, token);
+}
+static __attribute__((noinline)) void installTGLVAPitchFix(
+        KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+    auto *root = IORegistryEntry::getRegistryRoot();
+    const bool requested = checkKernelArgument("-wex-tglva-pitch-fix");
+    if (root) root->setProperty("WEXTGLVAPitchFixRequested", requested);
+    bool ready = false;
+    if (requested) {
+        const auto sym = patcher.solveSymbol<mach_vm_address_t>(
+            index, TGLVAPitchFixPolicy::PatchSymbol, address, size);
+        patcher.clearError();
+        if (sym >= address &&
+            TGLVAPitchFixPolicy::matchesPatchFunction(
+                reinterpret_cast<const uint8_t *>(address), size, sym - address)) {
+            KernelPatcher::RouteRequest route {
+                TGLVAPitchFixPolicy::PatchSymbol, wrapTGLVAPatchCodechal, orgTGLVAPatchCodechal
+            };
+            ready = patcher.routeMultiple(index, &route, 1, address, size) &&
+                orgTGLVAPatchCodechal != 0;
+            patcher.clearError();
+        }
+    }
+    tglVAPitchFixReady = ready;
+    if (root) {
+        root->setProperty("WEXTGLVAPitchFixReady", ready);
+        if (ready) {
+            if (auto *ser = OSSerializer::forTarget(nullptr, tglVAPitchFixSerializeHits)) {
+                root->setProperty("WEXTGLVAPitchFixHits", ser);
+                ser->release();
+            }
+        }
+    }
+    SYSLOG("igfx", "tglva-pitch-fix req=%d ready=%d", requested ? 1 : 0, ready ? 1 : 0);
 }
 
 // One diagnostic allocation on the real kernel task, after native start has
@@ -12257,6 +12315,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLHiZPageReservationReady",hizReady);
 			patcher.clearError();
+            installTGLVAPitchFix(patcher, index, address, size);
 			// The original block emits type2 with Fast Clear Enable=0, a
 			// forbidden pairing. Only this exact emitter's type2 gains bit8.
 			const uint8_t ccsPSBlock[] {0xC1,0xE0,0x06,0x83,0xC8,0x02,0x66,0x41,0x89,0x87,0xA0,0,0,0,0x66,0x41,0xC7,0x87,0xA2,0,0,0,0x80,0x1F};
