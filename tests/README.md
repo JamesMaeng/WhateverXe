@@ -34,6 +34,18 @@ The physical takeover and subsequent scanout require a separate hardware run.
 
 ## Maintaining test contracts
 
+`tgl_noccs` and `tgl_noccs_native` cover the opt-in `-wex-noccs` installer and
+the exact donor `EnableMultiContext` producer and consumers. Without the boot
+argument the installer performs no symbol lookup or patch write and preserves
+native CCS behavior. When enabled, it verifies the fixed
+`populateAccelConfig` and `initModeRegisters` offsets, the
+`EnableMultiContext` string, the bit-33 store block and the `RCU_MODE` consumer
+before changing only the two-byte store operand. Every symbol, size, byte or
+patcher failure fails closed and keeps the accelerator out of admission.
+Accelerator-backed runs also execute the donor store, engine mask, `RCU_MODE`
+and compute-context selection paths in RAM. Live GPU stability remains outside
+these CPU and fixture checks.
+
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
 reset, scheduler, event-machine, submit and wait callees. The exact TGL donor's
 successful non-render branch provides the increment/submit/one-second wait
